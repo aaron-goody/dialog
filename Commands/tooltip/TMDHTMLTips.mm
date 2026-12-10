@@ -11,12 +11,10 @@
 "$DIALOG" tooltip --html '<h1>‘foobar’</h1>'
 */
 
-NSString* const TMDTooltipPreferencesIdentifier = @"TM Tooltip";
-
-@interface TMDHTMLTip () <WebFrameLoadDelegate>
+@interface TMDHTMLTip () <WKNavigationDelegate>
 {
-	WebView*	webView;
-	WebPreferences* webPreferences;
+	WKWebView* webView;
+	NSPoint topLeft; // Where to show the tooltip: the window is resized for layout before it is shown
 
 	NSDate* didOpenAtDate; // ignore mouse moves for the next second
 	NSPoint mousePositionWhenOpened;
@@ -52,23 +50,13 @@ NSString* const TMDTooltipPreferencesIdentifier = @"TM Tooltip";
 		[self setHidesOnDeactivate:YES];
 		[self setIgnoresMouseEvents:YES];
 
-		webPreferences = [[WebPreferences alloc] initWithIdentifier:TMDTooltipPreferencesIdentifier];
-		[webPreferences setJavaScriptEnabled:YES];
-		[webPreferences setPlugInsEnabled:NO];
-		[webPreferences setUsesPageCache:NO];
-		[webPreferences setCacheModel:WebCacheModelDocumentViewer];
-		NSString* fontName = [NSUserDefaults.standardUserDefaults stringForKey:@"fontName"];
-		int fontSize = [NSUserDefaults.standardUserDefaults integerForKey:@"fontSize"] ?: 11;
-		NSFont* font = fontName ? [NSFont fontWithName:fontName size:fontSize] : [NSFont userFixedPitchFontOfSize:fontSize];
-		[webPreferences setStandardFontFamily:[font familyName]];
-		[webPreferences setDefaultFontSize:fontSize];
-		[webPreferences setDefaultFixedFontSize:fontSize];
+		WKWebViewConfiguration* configuration = [WKWebViewConfiguration new];
+		configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
 
-		webView = [[WebView alloc] initWithFrame:NSZeroRect];
-		[webView setPreferencesIdentifier:TMDTooltipPreferencesIdentifier];
+		webView = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
 		[webView setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
-		[webView setFrameLoadDelegate:self];
-		[webView setDrawsBackground:NO];
+		[webView setNavigationDelegate:self];
+		[webView setValue:@NO forKey:@"drawsBackground"]; // No public API before macOS 12 (underPageBackgroundColor)
 
 		[self setContentView:webView];
 	}
@@ -80,9 +68,19 @@ NSString* const TMDTooltipPreferencesIdentifier = @"TM Tooltip";
 // ===========
 - (void)setContent:(NSString*)content transparent:(BOOL)transparent
 {
+	NSString* fontName = [NSUserDefaults.standardUserDefaults stringForKey:@"fontName"];
+	NSInteger fontSize = [NSUserDefaults.standardUserDefaults integerForKey:@"fontSize"] ?: 11;
+	NSFont* font = (fontName ? [NSFont fontWithName:fontName size:fontSize] : nil) ?: [NSFont userFixedPitchFontOfSize:fontSize];
+	NSString* fontFamily = [font.familyName stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+
 	NSString* fullContent =	@"<html>"
 				@"<head>"
+				@"  <meta charset='utf-8'>"
 				@"  <style type='text/css' media='screen'>"
+				@"      body, pre, code, tt {"
+				@"          font-family: '%@';"
+				@"          font-size: %ldpx;"
+				@"      }"
 				@"      body {"
 				@"          background: %@;"
 				@"          margin: 0;"
@@ -97,33 +95,33 @@ NSString* const TMDTooltipPreferencesIdentifier = @"TM Tooltip";
 				@"<body>%@</body>"
 				@"</html>";
 
-	fullContent = [NSString stringWithFormat:fullContent, transparent ? @"transparent" : @"#F6EDC3", content];
-	[[webView mainFrame] loadHTMLString:fullContent baseURL:nil];
+	fullContent = [NSString stringWithFormat:fullContent, fontFamily, fontSize, transparent ? @"transparent" : @"#F6EDC3", content];
+
+	// Lay the page out large, then size down to fit the content once loaded
+	topLeft = NSMakePoint(NSMinX(self.frame), NSMaxY(self.frame));
+	NSRect screenFrame = [self screenFrame];
+	[self setContentSize:NSMakeSize(screenFrame.size.width - screenFrame.size.width / 3.0, screenFrame.size.height)];
+	[webView loadHTMLString:fullContent baseURL:nil];
 }
 
-- (void)sizeToContent
+// The visible frame of the screen the tooltip is on
+- (NSRect)screenFrame
 {
-	// Current tooltip position
-	NSPoint pos = NSMakePoint([self frame].origin.x, [self frame].origin.y + [self frame].size.height);
-
-	// Find the screen which we are displaying on
-	NSRect screenFrame = [[NSScreen mainScreen] visibleFrame];
+	NSPoint pos = topLeft;
 	for(NSScreen* candidate in [NSScreen screens])
 	{
 		if(NSPointInRect(pos, [candidate frame]))
-		{
-			screenFrame = [candidate visibleFrame];
-			break;
-		}
+			return [candidate visibleFrame];
 	}
+	return [[NSScreen mainScreen] visibleFrame];
+}
 
-	// The webview is set to a large initial size and then sized down to fit the content
-	[self setContentSize:NSMakeSize(screenFrame.size.width - screenFrame.size.width / 3.0, screenFrame.size.height)];
+- (void)sizeToContent:(NSSize)contentSize
+{
+	NSPoint pos = topLeft;
+	NSRect screenFrame = [self screenFrame];
 
-	double height = ceil([[[webView windowScriptObject] evaluateWebScript:@"document.body.getBoundingClientRect().bottom;"] doubleValue]);
-	double width  = ceil([[[webView windowScriptObject] evaluateWebScript:@"document.body.getBoundingClientRect().right;"] doubleValue]);
-
-	[webView setFrameSize:NSMakeSize(width, height)];
+	[webView setFrameSize:NSMakeSize(ceil(contentSize.width), ceil(contentSize.height))];
 
 	NSRect frame      = [self frameRectForContentRect:[webView frame]];
 	frame.size.width  = std::min(NSWidth(frame), NSWidth(screenFrame));
@@ -136,16 +134,19 @@ NSString* const TMDTooltipPreferencesIdentifier = @"TM Tooltip";
 	[self setFrameTopLeftPoint:pos];
 }
 
-- (void)delayedSizeAndShow:(id)sender
+- (void)webView:(WKWebView*)sender didFinishNavigation:(WKNavigation*)navigation
 {
-	[self sizeToContent];
-	[self orderFront:self];
-	[self runUntilUserActivity:self];
+	[webView evaluateJavaScript:@"(function () { const r = document.body.getBoundingClientRect(); return [ r.right, r.bottom ]; })()" completionHandler:^(id result, NSError* error){
+		NSArray* size = [result isKindOfClass:[NSArray class]] && [result count] == 2 ? result : @[ @300, @20 ];
+		[self sizeToContent:NSMakeSize([size[0] doubleValue], [size[1] doubleValue])];
+		[self orderFront:self];
+		[self performSelector:@selector(runUntilUserActivity:) withObject:self afterDelay:0];
+	}];
 }
 
-- (void)webView:(WebView*)sender didFinishLoadForFrame:(WebFrame*)frame;
+- (void)webView:(WKWebView*)sender didFailNavigation:(WKNavigation*)navigation withError:(NSError*)error
 {
-	[self performSelector:@selector(delayedSizeAndShow:) withObject:self afterDelay:0];
+	[self close];
 }
 
 // ==================
