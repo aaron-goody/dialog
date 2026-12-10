@@ -1,4 +1,5 @@
 target "tm_dialog2" {
+	require    ipc
 	sources    tm_dialog2.mm
 	executable "${target}"
 	frameworks Foundation
@@ -13,6 +14,7 @@ target "Dialog2" {
 	files @tm_dialog2   "Resources"
 	files Info.plist    "."
 
+	require ipc
 	sources CLIProxy.mm Dialog2.mm OptionParser.mm TMDCommand.mm
 	sources Commands/**/*.mm
 	executable "MacOS/${target}"

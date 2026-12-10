@@ -4,18 +4,33 @@
 //
 
 #import "Dialog2.h"
+#import <ipc/ipc.h>
 
-static double const AppVersion = 2.0;
+static double const AppVersion = 2.1;
 
-id connect ()
+// Hands the request to the plug-in: true once it has it
+static bool send_request (NSDictionary* request)
 {
-	NSString* portName = kDialogServerConnectionName;
-	if(char const* var = getenv("DIALOG_PORT_NAME"))
-		portName = @(var);
+	char const* path = getenv("DIALOG_PORT_NAME");
+	if(!path)
+	{
+		fprintf(stderr, "%s: DIALOG_PORT_NAME not set, run this from a TextMate command\n", getprogname());
+		return false;
+	}
 
-	id proxy = [NSConnection rootProxyForConnectionWithRegisteredName:portName host:nil];
-	[proxy setProtocolForProxy:@protocol(DialogServerProtocol)];
-	return proxy;
+	int fd = ipc::connect(path);
+	if(fd == -1)
+	{
+		fprintf(stderr, "error reaching server: %s: %s\n", path, strerror(errno));
+		return false;
+	}
+
+	std::string error;
+	bool res = ipc::send(fd, request, &error) && ipc::receive(fd, &error);
+	if(!res)
+		fprintf(stderr, "error reaching server: %s\n", error.empty() ? "no reply" : error.c_str());
+	close(fd);
+	return res;
 }
 
 char const* create_pipe (char const* name)
@@ -56,13 +71,6 @@ int main (int argc, char const* argv[])
 		execv(getenv("DIALOG_1"), (char* const*)argv);
 
 	@autoreleasepool{
-		id<DialogServerProtocol> proxy = connect();
-		if(!proxy)
-		{
-			fprintf(stderr, "error reaching server\n");
-			exit(EX_UNAVAILABLE);
-		}
-
 		char const* stdinName  = create_pipe("stdin");
 		char const* stdoutName = create_pipe("stdout");
 		char const* stderrName = create_pipe("stderr");
@@ -80,7 +88,13 @@ int main (int argc, char const* argv[])
 			@"arguments":   args,
 		};
 
-		[proxy connectFromClientWithOptions:dict];
+		if(!send_request(dict))
+		{
+			unlink(stdinName);
+			unlink(stdoutName);
+			unlink(stderrName);
+			exit(EX_UNAVAILABLE);
+		}
 
 		int inputFd  = open_pipe(stdinName, O_WRONLY);
 		int outputFd = open_pipe(stdoutName, O_RDONLY);
